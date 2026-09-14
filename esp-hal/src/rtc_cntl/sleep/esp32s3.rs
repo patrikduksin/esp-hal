@@ -14,6 +14,21 @@ use crate::{
     soc::regi2c,
 };
 
+/// ESP32-S3 light-sleep hardware evidence captured before interrupt cleanup.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct LightSleepStatus {
+    /// The controller explicitly rejected sleep entry.
+    pub rejected: bool,
+    /// The controller latched a sleep wakeup event.
+    pub woke: bool,
+    /// No completion was observed within the RTC deadline.
+    pub timed_out: bool,
+    /// Raw RTC wake-source bits, meaningful when `woke` is true.
+    pub wakeup_cause: u32,
+    /// RTC microseconds across entry and return, including entry overhead.
+    pub elapsed_us: u64,
+}
+
 // Approximate mapping of voltages to RTC_CNTL_DBIAS_WAK, RTC_CNTL_DBIAS_SLP,
 // RTC_CNTL_DIG_DBIAS_WAK, RTC_CNTL_DIG_DBIAS_SLP values.
 // Valid if RTC_CNTL_DBG_ATTEN is 0.
@@ -827,6 +842,21 @@ impl RtcSleepConfig {
                 .clk_conf()
                 .modify(|_, w| w.xtal_global_force_nogating().bit(self.xtal_fpu()));
         }
+    }
+
+    pub(crate) fn start_light_sleep_observed(&self, wakeup_triggers: WakeTriggers) {
+        let rtc = LPWR::regs();
+        rtc.reset_state()
+            .modify(|_, w| w.procpu_stat_vector_sel().set_bit());
+        rtc.wakeup_state().modify(|_, w| unsafe {
+            w.wakeup_ena().bits(wakeup_triggers.0.into())
+        });
+        rtc.slp_reject_conf().modify(|_, w| unsafe {
+            w.sleep_reject_ena().bits(u32::from(wakeup_triggers.0 & 0x7fff))
+        });
+        // Match the ESP-IDF ESP32-S3 entry: set sleep enable only. The older
+        // HAL entry also writes SLP_WAKEUP and does not wait for completion.
+        rtc.state0().modify(|_, w| w.sleep_en().set_bit());
     }
 
     pub(crate) fn start_sleep(&self, wakeup_triggers: WakeTriggers) {
