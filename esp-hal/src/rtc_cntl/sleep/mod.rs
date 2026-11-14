@@ -66,6 +66,21 @@ pub(crate) fn init(rtc: &Rtc<'_>) {
     set_mask(0);
 }
 
+/// What the hardware did with a [`LowPower::sleep_light_with_status`] request.
+#[cfg(esp32s3)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LightSleepOutcome {
+    /// The sleep controller latched a wakeup. [`crate::rtc_cntl::wakeup_cause`] names the source.
+    Woke,
+    /// The sleep controller rejected the request, because a wakeup source was already asserted.
+    Rejected,
+    /// Neither a wakeup nor a rejection arrived before the deadline, and admission was cancelled.
+    /// This is not proof that the chip did not sleep.
+    TimedOut,
+    /// No wakeup source is enabled, so the call did not request a sleep.
+    NoWakeupSource,
+}
+
 /// Low-power management.
 ///
 /// The sleep calls do not take the wakeup sources that end the sleep. Each driver enables the
@@ -163,6 +178,63 @@ impl<'d> LowPower<'d> {
     #[cfg(sleep_light_sleep)]
     pub fn sleep_light(&mut self, config: RtcSleepConfig) {
         self.sleep(config, SleepKind::Light, true);
+    }
+
+    /// Enters light sleep like [`Self::sleep_light`], and reports what the hardware did.
+    ///
+    /// [`Self::sleep_light`] reports neither a rejection nor a request that never completes. This
+    /// entry clears stale sleep interrupts first, and waits for a wakeup or a rejection under an
+    /// RTC deadline of `timeout`. The deadline bounds only a request that never reaches sleep.
+    ///
+    /// The entry applies `config` as given. Unlike [`Self::sleep_light`], it does not suspend the
+    /// UARTs or advance the system timer by the time slept. The caller must quiesce DMA and
+    /// radios, and prevent scheduler and interrupt execution across this call.
+    #[cfg(esp32s3)]
+    pub fn sleep_light_with_status(
+        &mut self,
+        config: RtcSleepConfig,
+        timeout: crate::time::Duration,
+    ) -> LightSleepOutcome {
+        let mut config = config;
+        config.set_sleep_kind(SleepKind::Light);
+        run_entry_hooks(&mut config);
+        config.apply();
+
+        let wakeup_mask = mask();
+        if wakeup_mask == 0 {
+            return LightSleepOutcome::NoWakeupSource;
+        }
+
+        let rtc = LPWR::regs();
+        rtc.int_clr().write(|w| {
+            w.slp_reject().clear_bit_by_one();
+            w.slp_wakeup().clear_bit_by_one()
+        });
+        let timeout_ticks = crate::clock::us_to_rtc_ticks(timeout.as_micros());
+        let before = super::time_since_boot_raw();
+        config.start_sleep(wakeup_mask, reject_mask());
+        let outcome = loop {
+            let status = rtc.int_raw().read();
+            if status.slp_reject().bit_is_set() {
+                break LightSleepOutcome::Rejected;
+            }
+            if status.slp_wakeup().bit_is_set() {
+                break LightSleepOutcome::Woke;
+            }
+            if super::time_since_boot_raw().saturating_sub(before) >= timeout_ticks {
+                rtc.state0().modify(|_, w| w.sleep_en().clear_bit());
+                break LightSleepOutcome::TimedOut;
+            }
+            core::hint::spin_loop();
+        };
+        config.finish_sleep();
+        run_exit_hooks();
+
+        if outcome == LightSleepOutcome::Woke {
+            super::LIGHT_SLEEP_WAKEUP.store(true, portable_atomic::Ordering::Relaxed);
+        }
+        gpio::wakeup::record_wakeup();
+        outcome
     }
 
     /// Calculates the sleep configuration from the wakeup-enable mask, and enters the sleep.
