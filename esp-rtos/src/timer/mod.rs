@@ -297,11 +297,16 @@ extern "C" fn timer_tick_handler() {
 
         // This handler can run on any CPU that runs the scheduler, so we must trigger the
         // scheduler on the CPU whose time slice ran out, not on a fixed one.
+        //
+        // The trigger stays pending until that CPU runs its scheduler, which sets the CPU's next
+        // time slice. Until then the expired slice must not hold the alarm in the past: a CPU
+        // with interrupts masked would otherwise keep this handler firing on the other CPU.
         for cpu in Cpu::all() {
             if active_cores.contains(cpu)
                 && now >= time_driver.timer_queue.time_slice_target[cpu as usize]
             {
                 task::trigger_scheduler(RunSchedulerOn::RunOnCore(cpu));
+                time_driver.timer_queue.time_slice_target[cpu as usize] = u64::MAX;
             }
         }
 
