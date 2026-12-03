@@ -209,13 +209,25 @@ impl SchedulerState {
         priority: usize,
         pinned_to: Option<Cpu>,
     ) -> TaskPtr {
-        if let Some(cpu) = pinned_to {
-            assert!(
-                self.active_cores.contains(cpu),
-                "Cannot create a task on {:?}, because the scheduler does not run on it",
-                cpu
-            );
-        }
+        // A task never moves between cores: one without affinity stays on the core that creates
+        // it. On Xtensa a core switching away from a task still runs on that task's stack after it
+        // releases the scheduler lock: its trap frame, which by then holds the next task's
+        // context, sits below the task's saved stack pointer until `rfe`. If the other core could
+        // resume the task in that window, the task's first frames would overwrite the trap frame
+        // and the first core would restore a garbage stack pointer.
+        let pinned_to = match pinned_to {
+            Some(cpu) => cpu,
+            None => {
+                info!("Task '{}' has no core affinity, pinned to {:?}", name, Cpu::current());
+                Cpu::current()
+            }
+        };
+        assert!(
+            self.active_cores.contains(pinned_to),
+            "Cannot create a task on {:?}, because the scheduler does not run on it",
+            pinned_to
+        );
+        let pinned_to = Some(pinned_to);
 
         let mut task = Box::new_in(
             Task::new(name, task, param, task_stack_size, priority, pinned_to),
